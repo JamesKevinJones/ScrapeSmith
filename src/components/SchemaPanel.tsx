@@ -82,7 +82,7 @@ export function SchemaPanel({
       </div>
 
       <p className="text-xs text-[#9CA3AF]">
-        Passed directly as Gemini <code className="text-[#D1D5DB]">responseSchema</code>. Edit descriptions,
+        Passed directly to the model as its JSON <code className="text-[#D1D5DB]">responseSchema</code>. Edit descriptions,
         types, or constraints before running. Missing fields are always returned as{' '}
         <code className="text-[#D1D5DB]">null</code>.
       </p>

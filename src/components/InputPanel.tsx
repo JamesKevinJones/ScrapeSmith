@@ -546,7 +546,7 @@ export function InputPanel({
                     }
                     className="mt-0.5 rounded accent-[#3B82F6]"
                   />
-                  <span>Fall back to Gemini AI if CSS selector returns no elements</span>
+                  <span>Fall back to AI extraction if CSS selector returns no elements</span>
                 </label>
               )}
             </div>

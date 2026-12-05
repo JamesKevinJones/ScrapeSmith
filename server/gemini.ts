@@ -26,6 +26,13 @@ import {
   fetchPageWithSession,
   type PageFetchResult,
 } from './htmlExtractor.ts';
+import {
+  hasGeminiKey,
+  LlmHttpError,
+  openAICompatibleJson,
+  resolveJsonProvider,
+  shouldFetchServerSide,
+} from './llm.ts';
 
 const GEMINI_MODEL = 'gemini-4-hydrogen';
 const REQUEST_TIMEOUT_MS = 45_000;
@@ -62,6 +69,68 @@ function getClient(): GoogleGenAI {
     cachedApiKey = apiKey;
   }
   return cachedClient;
+}
+
+/**
+ * Google Search and URL-context grounding only exist on Gemini. With another provider
+ * configured and no Gemini key, say so plainly instead of reporting a missing key.
+ */
+function getGroundingClient(feature: string): GoogleGenAI {
+  if (!hasGeminiKey() && resolveJsonProvider().kind === 'openai-compatible') {
+    throw new GeminiApiError(
+      `${feature} uses Gemini's Google Search / URL grounding, which other providers don't offer. Add GEMINI_API_KEY to use it; schema generation and page extraction work with your configured provider.`,
+      501,
+      'FEATURE_REQUIRES_GEMINI',
+      false
+    );
+  }
+  return getClient();
+}
+
+function providerHttpError(err: LlmHttpError): GeminiApiError {
+  if (err.status === 401 || err.status === 403) {
+    return new GeminiApiError('The model provider rejected the credentials. Check LLM_API_KEY.', 403, 'API_KEY_INVALID', false);
+  }
+  if (err.status === 429) return new GeminiApiError(`${err.message}. Wait a moment and retry.`, 429, 'RESOURCE_EXHAUSTED', true);
+  if (err.status === 503) return new GeminiApiError(err.message, 503, 'UNAVAILABLE', true);
+  return new GeminiApiError(err.message, 502, 'PROVIDER_ERROR', false);
+}
+
+/** Structured-JSON generation on whichever provider is configured (LLM_BASE_URL, else Gemini). */
+async function generateJson(call: {
+  contents: string;
+  systemInstruction?: string;
+  responseSchema: Schema;
+}): Promise<{ text: string }> {
+  const provider = resolveJsonProvider();
+  if (provider.kind === 'openai-compatible') {
+    try {
+      const text = await openAICompatibleJson(provider, {
+        system: call.systemInstruction,
+        prompt: call.contents,
+        schema: call.responseSchema,
+      });
+      return { text };
+    } catch (err) {
+      if (err instanceof LlmHttpError) throw providerHttpError(err);
+      throw new GeminiApiError(
+        `Couldn't reach the model provider at ${provider.baseUrl}. Check LLM_BASE_URL.`,
+        502,
+        'PROVIDER_UNREACHABLE',
+        true
+      );
+    }
+  }
+  const response = await getClient().models.generateContent({
+    model: GEMINI_MODEL,
+    contents: call.contents,
+    config: {
+      ...(call.systemInstruction ? { systemInstruction: call.systemInstruction } : {}),
+      responseMimeType: 'application/json',
+      responseSchema: call.responseSchema,
+    },
+  });
+  return { text: response.text ?? '' };
 }
 
 function classifyGeminiError(err: unknown): GeminiApiError {
@@ -236,7 +305,6 @@ async function repairJsonWithModel<T>(
   targetSchema: Schema,
   parseError: string
 ): Promise<T> {
-  const ai = getClient();
   const repairPrompt = [
     'You are a strict JSON repair assistant.',
     'Convert the malformed output below into valid JSON that strictly conforms to the provided responseSchema.',
@@ -249,14 +317,7 @@ async function repairJsonWithModel<T>(
 
   const response = await callWithRateLimitRetry(() =>
     withTimeout(
-      ai.models.generateContent({
-        model: GEMINI_MODEL,
-        contents: repairPrompt,
-        config: {
-          responseMimeType: 'application/json',
-          responseSchema: targetSchema,
-        },
-      }),
+      generateJson({ contents: repairPrompt, responseSchema: targetSchema }),
       REQUEST_TIMEOUT_MS,
       'JSON repair'
     )
@@ -285,7 +346,6 @@ export async function generateSchemaFromDescription(
     throw new GeminiApiError(pii.message, 400, 'PII_REFUSED', false);
   }
 
-  const ai = getClient();
   const schemaDefResponseSchema: Schema = {
     type: Type.OBJECT,
     properties: {
@@ -334,15 +394,10 @@ export async function generateSchemaFromDescription(
 
   const response = await callWithRateLimitRetry(() =>
     withTimeout(
-      ai.models.generateContent({
-        model: GEMINI_MODEL,
+      generateJson({
         contents: prompt,
-        config: {
-          systemInstruction:
-            'You are ScrapeSmith Schema Architect. Return only valid JSON matching the responseSchema.',
-          responseMimeType: 'application/json',
-          responseSchema: schemaDefResponseSchema,
-        },
+        systemInstruction: 'You are ScrapeSmith Schema Architect. Return only valid JSON matching the responseSchema.',
+        responseSchema: schemaDefResponseSchema,
       }),
       REQUEST_TIMEOUT_MS,
       'Schema generation'
@@ -407,7 +462,7 @@ export async function discoverUrlsForTopic(
   topic: string,
   fieldsText = ''
 ): Promise<DiscoverUrlsResponse> {
-  const ai = getClient();
+  const ai = getGroundingClient('Topic discovery');
 
   const prompt = [
     `Find 3 to 5 reputable, publicly accessible web pages (no login walls or paywalls) for this topic: "${topic}".`,
@@ -727,7 +782,6 @@ async function extractFromFetchedDomWithGemini(
   geminiSchema: Schema,
   cssHintRows: ExtractedRow[]
 ): Promise<{ payload: Record<string, unknown>; repaired: boolean }> {
-  const ai = getClient();
   const fieldSummary = fields.map(describeFieldWithRules).join('\n');
 
   const sections: string[] = [
@@ -767,14 +821,10 @@ async function extractFromFetchedDomWithGemini(
 
   const response = await callWithRateLimitRetry(() =>
     withTimeout(
-      ai.models.generateContent({
-        model: GEMINI_MODEL,
+      generateJson({
         contents: sections.join('\n'),
-        config: {
-          systemInstruction: EXTRACTION_SYSTEM_INSTRUCTION,
-          responseMimeType: 'application/json',
-          responseSchema: geminiSchema,
-        },
+        systemInstruction: EXTRACTION_SYSTEM_INSTRUCTION,
+        responseSchema: geminiSchema,
       }),
       REQUEST_TIMEOUT_MS,
       'DOM structured extraction'
@@ -806,7 +856,7 @@ async function executeExtractionPass(
   repaired: boolean;
   retrievalFailureStatus: string | null;
 }> {
-  const ai = getClient();
+  const ai = getGroundingClient('Extracting a page the server could not fetch directly');
   const fieldSummary = fields.map(describeFieldWithRules).join('\n');
 
   const prompt =
@@ -929,7 +979,10 @@ export async function extractFromUrl(req: ExtractUrlRequest): Promise<ExtractUrl
   const hasCssSelectors = req.fields.some((f) => Boolean(f.rules?.cssSelector?.trim()));
   const wantsMergedTables = req.fields.some((f) => Boolean(f.rules?.expandMergedCells));
   const wantsDynamic = req.fields.some((f) => Boolean(f.rules?.waitForDynamic));
-  const needsDomPipeline = hasSessionAuth || hasCssSelectors || wantsMergedTables;
+  const needsDomPipeline = shouldFetchServerSide(
+    { hasSessionAuth, hasCssSelectors, wantsMergedTables },
+    resolveJsonProvider().kind
+  );
 
   // Path A: Direct authenticated fetch and/or deterministic DOM rules (CSS overrides + merged table expansion)
   if (needsDomPipeline) {
@@ -1091,6 +1144,7 @@ export async function extractFromUrl(req: ExtractUrlRequest): Promise<ExtractUrl
     const classified = classifyGeminiError(err);
     if (
       classified.code === 'API_KEY_MISSING' ||
+      classified.code === 'FEATURE_REQUIRES_GEMINI' ||
       classified.code === 'API_KEY_INVALID' ||
       classified.code === 'PII_REFUSED' ||
       classified.code === 'RESOURCE_EXHAUSTED'
