@@ -34,6 +34,7 @@ jobs:
           src/utils/sessionStore.test.ts
           src/utils/sheetsMapping.test.ts
           server/htmlExtractor.test.ts
+          server/llm.test.ts
 
       - name: Build production bundle
         run: npm run build
