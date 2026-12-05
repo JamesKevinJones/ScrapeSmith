@@ -7,6 +7,11 @@ import type {
   FieldType,
   SessionHeaderPayload,
 } from '../src/types/index.ts';
+import { assertUrlAllowed, type HostResolver } from './urlGuard.ts';
+
+/** Most redirects followed before giving up. Each hop is re-checked by the SSRF guard. */
+export const MAX_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 export interface ExpandedHtmlTable {
   index: number;
@@ -352,33 +357,59 @@ export async function fetchPageWithSession(
   options: {
     sessionAuth?: SessionHeaderPayload | null;
     timeoutMs?: number;
+    /** Hostname resolver for the SSRF guard; defaults to the system resolver. */
+    resolver?: HostResolver;
+    fetchImpl?: typeof fetch;
   } = {}
 ): Promise<PageFetchResult> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), options.timeoutMs ?? 20_000);
+  const doFetch = options.fetchImpl ?? fetch;
 
-  const headers: Record<string, string> = {
+  const baseHeaders: Record<string, string> = {
     'User-Agent':
       'Mozilla/5.0 (compatible; ScrapeSmith/1.0; +https://scrapesmith.app) AppleWebKit/537.36',
     Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
     'Accept-Language': 'en-US,en;q=0.9',
   };
 
-  if (options.sessionAuth?.headerName && options.sessionAuth?.headerValue) {
-    headers[options.sessionAuth.headerName] = options.sessionAuth.headerValue;
-  }
+  const session =
+    options.sessionAuth?.headerName && options.sessionAuth?.headerValue ? options.sessionAuth : null;
 
   try {
-    const res = await fetch(url, {
-      method: 'GET',
-      headers,
-      redirect: 'follow',
-      signal: controller.signal,
-    });
+    const sessionOrigin = new URL(url).origin;
+    // Redirects are followed by hand so every hop passes the SSRF guard before it is requested.
+    let currentUrl = url;
+    let res: Response;
+    for (let hop = 0; ; hop += 1) {
+      await assertUrlAllowed(currentUrl, options.resolver);
+
+      const headers = { ...baseHeaders };
+      // Only send the session credential to the origin the user gave it for.
+      if (session && new URL(currentUrl).origin === sessionOrigin) {
+        headers[session.headerName] = session.headerValue;
+      }
+
+      res = await doFetch(currentUrl, {
+        method: 'GET',
+        headers,
+        redirect: 'manual',
+        signal: controller.signal,
+      });
+
+      const location = res.headers.get('location');
+      if (!REDIRECT_STATUSES.has(res.status) || !location) break;
+
+      await res.body?.cancel();
+      if (hop >= MAX_REDIRECTS) {
+        throw new Error(`Too many redirects (more than ${MAX_REDIRECTS}).`);
+      }
+      currentUrl = new URL(location, currentUrl).toString();
+    }
 
     const contentType = res.headers.get('content-type') ?? '';
     const html = await res.text();
-    const finalUrl = res.url || url;
+    const finalUrl = currentUrl;
     const authCheck = detectLoginWallInHtml(res.status, url, finalUrl, html);
     const expandedTables = expandHtmlTables(html);
     const hydrationPayloads = extractHydrationData(html);

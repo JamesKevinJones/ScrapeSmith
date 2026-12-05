@@ -20,6 +20,7 @@ import type {
 import { checkPiiViolation } from '../src/utils/piiGuard.ts';
 import { fieldsToJsonSchema, RESERVED_FIELD_NAMES, slugifyFieldName } from '../src/utils/schemaBuilder.ts';
 import { normalizeUrl } from '../src/utils/urlParser.ts';
+import { UrlNotAllowedError } from './urlGuard.ts';
 import {
   buildCleanPageText,
   extractByCssSelectors,
@@ -41,6 +42,13 @@ export class GeminiApiError extends Error {
     this.statusCode = statusCode;
     this.code = code;
     this.retryable = retryable;
+  }
+}
+
+/** Surfaces an SSRF-guard refusal as a 400 instead of letting a catch-all swallow it. */
+function rethrowIfUrlNotAllowed(err: unknown): void {
+  if (err instanceof UrlNotAllowedError) {
+    throw new GeminiApiError(err.message, 400, 'URL_NOT_ALLOWED', false);
   }
 }
 
@@ -531,6 +539,7 @@ export async function verifySessionForUrl(
       message: `Session verified (HTTP ${res.status}). Ready to extract.`,
     };
   } catch (err) {
+    rethrowIfUrlNotAllowed(err);
     const msg = err instanceof Error ? err.message : 'Unable to reach target URL.';
     return {
       ok: false,
@@ -1007,6 +1016,7 @@ export async function extractFromUrl(req: ExtractUrlRequest): Promise<ExtractUrl
       }
       // If page is a dynamic JS SPA shell or static fetch returned non-OK without auth, fall through to URL Context
     } catch (err) {
+      rethrowIfUrlNotAllowed(err);
       if (hasSessionAuth) {
         const msg = err instanceof Error ? err.message : 'Authenticated fetch failed.';
         return {
